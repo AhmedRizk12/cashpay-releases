@@ -1,0 +1,91 @@
+name: Cloud APK Builder (Flutter)
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_type:
+        description: 'Build Type (release or debug)'
+        required: false
+        default: 'release'
+        type: choice
+        options:
+          - release
+          - debug
+
+permissions:
+  contents: write
+  actions: write
+
+jobs:
+  build-apk:
+    name: Build Flutter Android APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: 📥 Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: ☕ Setup Java JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: 🎯 Setup Flutter SDK
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.22.x'
+          channel: 'stable'
+          cache: true
+
+      - name: 📱 Generate Android Platform Scaffolding
+        run: |
+          PKG_NAME=$(echo "${{ github.event.repository.name }}" | tr '-' '_' | tr -cd 'a-z0-9_')
+          if [ -z "$PKG_NAME" ]; then PKG_NAME="app"; fi
+          echo "Using sanitized Dart package name: $PKG_NAME"
+          if [ ! -d "android" ]; then
+            echo "Generating modern Android platform scaffolding..."
+            flutter create . --platforms=android --project-name "$PKG_NAME" --org com.rizk
+          fi
+          mkdir -p android
+          touch android/gradle.properties
+          grep -q "android.useAndroidX" android/gradle.properties || echo "android.useAndroidX=true" >> android/gradle.properties
+          grep -q "android.enableJetifier" android/gradle.properties || echo "android.enableJetifier=true" >> android/gradle.properties
+
+      - name: 📦 Install Flutter Dependencies
+        run: flutter pub get
+
+      - name: 🔨 Compile Android APK
+        run: |
+          if [ "${{ github.event.inputs.build_type }}" = "debug" ]; then
+            flutter build apk --debug
+          else
+            flutter build apk --release || flutter build apk --debug
+          fi
+
+      - name: 🧹 Cleanup Old Actions Artifacts (Free 500MB Quota)
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          IDS=$(gh api repos/${{ github.repository }}/actions/artifacts --paginate -q '.artifacts[].id')
+          for id in $IDS; do
+            gh api -X DELETE repos/${{ github.repository }}/actions/artifacts/$id || true
+          done
+
+      - name: 🚀 Publish Private GitHub Release (Direct APK Download)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="build-${GITHUB_RUN_NUMBER}"
+          APK_FILE=$(ls build/app/outputs/flutter-apk/*.apk | head -n 1)
+          if [ -z "$APK_FILE" ]; then echo "No APK found"; exit 1; fi
+          gh release create "$TAG" "$APK_FILE" \
+            --title "${{ github.event.repository.name }} APK (Run #${GITHUB_RUN_NUMBER})" \
+            --notes "Direct APK download built on ${GITHUB_SHA::7}." \
+            --prerelease
+          OLD_TAGS=$(gh release list --limit 100 --json tagName -q '[.[] | select(.tagName | startswith("build-"))][3:][].tagName')
+          for old in $OLD_TAGS; do
+            gh release delete "$old" --yes --cleanup-tag || true
+          done
